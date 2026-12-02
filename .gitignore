@@ -34,3 +34,6 @@ dist/
 logs/
 *.log
 *.pem
+
+rust/
+.omo
