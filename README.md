@@ -35,6 +35,7 @@
 
 ```text
 .
+├── build.sh
 ├── config/
 │   ├── config.yaml
 │   ├── config.yaml.example
@@ -266,12 +267,23 @@ GET /api/v1/health
     "client_count": 1,
     "hot_reload": "enabled",
     "timestamp": "2026-05-28T12:00:00Z",
-    "version": "v1.0.0"
+    "version": "v1.1.0"
   }
 }
 ```
 
-### 2. 获取公众号 Token
+说明：`/api/v1/health` 受 readiness 限制，预热期间返回 503。
+
+### 2. 存活 / 就绪探针（推荐 K8s、负载均衡使用）
+
+```http
+GET /probe/livez   # 存活探针：进程存活即返回 200，永不返回 503
+GET /probe/readyz  # 就绪探针：预热完成后返回 200，预热期间返回 503
+```
+
+探针路由不鉴权、不受 readiness 限制；建议 K8s livenessProbe 使用 `/probe/livez`、readinessProbe 使用 `/probe/readyz`，避免预热期间被误杀重启。
+
+### 3. 获取公众号 Token
 
 ```http
 GET /api/v1/wechat/token?appid=wx123
@@ -309,20 +321,20 @@ X-Signature: base64-encoded-signature
 ### 1. 启动预热
 启动时会预加载全部公众号 Token。
 
-- 预热成功：服务进入就绪状态
+- 预热直接读写正式 Redis key：重启时若正式 key 中的 token 仍有效则直接复用，不重复请求微信接口
+- 预热成功：服务进入就绪状态（`/probe/readyz` 返回 200）
 - 部分预热失败：服务降级启动，后续由自动刷新补齐
 
-### 2. Token 获取流程
+### 2. Token 获取流程（stale-while-revalidate）
 1. 先查 Redis
-2. 若 Token 仍有效，直接返回
-3. 若失效，尝试获取分布式锁
-4. 拿到锁的实例请求微信接口并刷新 Token
-5. 刷新结果写回 Redis
+2. token 距硬过期超过 60 秒：直接返回。若已进入 `refresh_ahead` 提前刷新窗口，同时后台异步刷新（带去重与 2 分钟冷却），请求不被微信 API 阻塞
+3. token 硬过期或不存在：申请分布式锁同步刷新（未抢到锁的实例轮询等待持锁者写入，最长 3 秒）
+4. 刷新结果写回 Redis
 
 ### 3. 自动刷新
 - 仅主节点执行自动刷新
-- 主节点通过 Redis 锁选举
-- 多实例部署时可避免重复刷新
+- 主节点通过 Redis 锁选举（锁 value 为节点唯一标识，主节点每轮续期，宕机后锁过期、其他节点下一轮自动接管），多实例部署下每轮均由同一主节点执行刷新
+- 避免重复刷新
 
 ### 4. 配置热重载
 程序会监听配置文件所在目录，在配置文件变更时自动热重载。
@@ -365,7 +377,9 @@ go test ./...
 - 公钥建议使用文件路径配置，避免把 PEM 直接塞进 YAML
 - 多实例部署时保持配置一致
 - 线上如需落盘日志，建议将 `logger.output_path` 配置为目录，例如 `logs`
+- K8s 探针：livenessProbe 用 `/probe/livez`，readinessProbe 用 `/probe/readyz`
 - 建议配合进程管理器或容器平台运行
+- 热重载日志只记录变更项名称，不记录密钥值；配置中的密钥不会写入日志
 
 ---
 
