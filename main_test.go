@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -215,6 +216,32 @@ func TestIsFatalWeChatError(t *testing.T) {
 	}
 	if isFatalWeChatError(assertErr("temporary upstream timeout")) {
 		t.Fatal("expected transient error to remain retryable")
+	}
+}
+
+func TestNormalizeRedisPrefix(t *testing.T) {
+	cases := map[string]string{
+		"wechat_token_center:": "wechat_token_center",
+		"  wx_token:  ":        "wx_token",
+		"wx_token":             "wx_token",
+		":":                    "",
+		"":                     "",
+	}
+	for input, want := range cases {
+		if got := normalizeRedisPrefix(input); got != want {
+			t.Fatalf("normalizeRedisPrefix(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestRedisKeySingleColonAfterNormalize(t *testing.T) {
+	prevCfg := cfg
+	cfg = Config{Redis: RedisConfig{Prefix: normalizeRedisPrefix("wechat_token_center:")}}
+	t.Cleanup(func() { cfg = prevCfg })
+
+	key := fmt.Sprintf("%s:token:%s", getRedisPrefix(), "wx123")
+	if key != "wechat_token_center:token:wx123" {
+		t.Fatalf("expected single-colon key, got %q", key)
 	}
 }
 

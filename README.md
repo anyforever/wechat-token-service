@@ -132,7 +132,7 @@ accounts:
 - `addr`：Redis 地址
 - `password`：Redis 密码
 - `db`：Redis DB 编号
-- `prefix`：Redis Key 前缀
+- `prefix`：Redis Key 前缀（自动去除首尾空白与尾部冒号，key 统一为 `prefix:token:appid` 形式，带尾冒号不会产生双冒号）
 
 #### wechat
 - `token_api`：微信获取 Token 接口地址（支持热重载）

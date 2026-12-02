@@ -1195,7 +1195,6 @@ func reloadConfig(configPath string) error {
 
 	cfg = newCfg
 	cfgMutex.Unlock()
-
 	updateClientCache(newCfg.API.Clients)
 	manager.UpdateAccounts(newCfg.Accounts)
 	manager.UpdateWeChatConfig(newCfg.WeChat)
@@ -1511,9 +1510,18 @@ func loadConfig(configPath string) {
 		panic(fmt.Sprintf("解析配置文件失败: %v", err))
 	}
 
+	cfg.Redis.Prefix = normalizeRedisPrefix(cfg.Redis.Prefix)
+
 	if err := validateConfig(&cfg); err != nil {
 		panic(fmt.Sprintf("初始配置校验失败: %v", err))
 	}
+}
+
+// normalizeRedisPrefix 规范化 Redis 前缀：去首尾空白与尾部冒号。
+// 前缀不带尾冒号，key 拼接处统一加 ":"，避免出现 "prefix::token:x" 双冒号 key
+func normalizeRedisPrefix(prefix string) string {
+	prefix = strings.TrimSpace(prefix)
+	return strings.TrimSuffix(prefix, ":")
 }
 
 func normalizeConfigPath(configPath string) (string, error) {
