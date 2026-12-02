@@ -16,9 +16,11 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,7 +50,9 @@ const (
 	// tokenUsableMargin：距硬过期不足该值时视为不可用的安全边界
 	tokenUsableMargin = 60 * time.Second
 	lockWaitInterval  = 250 * time.Millisecond
-	lockWaitTimeout   = 3 * time.Second
+	// lockWaitTimeout 覆盖单次刷新最坏耗时（3 次重试 ×10s 上游超时 + 退避）的主场景；
+	// 未抢到锁的等待者以 callCtx 超时兜底
+	lockWaitTimeout = 12 * time.Second
 	// asyncRefreshCooldown：防止刷新窗口内的请求风暴触发高频微信调用
 	asyncRefreshCooldown   = 2 * time.Minute
 	autoRefreshConcurrency = 10
@@ -300,16 +304,18 @@ func (m *TokenManager) restartAutoRefresh() {
 func (m *TokenManager) PreloadAllTokens() error {
 	logger.Info("开始预加载所有公众号Token（预热模式）")
 
-	var wg sync.WaitGroup
-	errChan := make(chan error, len(m.accounts))
-	sem := make(chan struct{}, autoRefreshConcurrency)
-
+	// 锁内取完整快照：errChan 容量、并发范围、错误统计都基于同一份账号集合，
+	// 避免与热重载替换账号表竞争（-race 下 len(m.accounts) 裸读会报 DATA RACE）
 	m.mutex.RLock()
 	appIDs := make([]string, 0, len(m.accounts))
 	for appID := range m.accounts {
 		appIDs = append(appIDs, appID)
 	}
 	m.mutex.RUnlock()
+
+	var wg sync.WaitGroup
+	errChan := make(chan error, len(appIDs))
+	sem := make(chan struct{}, autoRefreshConcurrency)
 
 	for _, appID := range appIDs {
 		wg.Add(1)
@@ -408,7 +414,7 @@ func (m *TokenManager) isTokenFresh(tokenInfo *TokenInfo) bool {
 	return time.Now().Before(refreshTime)
 }
 
-func (m *TokenManager) refreshTokenFromWeChat(appid string, account Account) (*TokenInfo, error) {
+func (m *TokenManager) refreshTokenFromWeChat(callCtx context.Context, appid string, account Account) (*TokenInfo, error) {
 	weChatCfg := m.GetWeChatConfig()
 
 	const maxRetries = maxRefreshRetries
@@ -416,7 +422,7 @@ func (m *TokenManager) refreshTokenFromWeChat(appid string, account Account) (*T
 
 	var lastErr error
 	for attempt := 1; attempt <= maxRetries; attempt++ {
-		tokenInfo, err := m.doRefreshTokenFromWeChat(appid, account, weChatCfg)
+		tokenInfo, err := m.doRefreshTokenFromWeChat(callCtx, appid, account, weChatCfg)
 		if err == nil {
 			return tokenInfo, nil
 		}
@@ -425,6 +431,9 @@ func (m *TokenManager) refreshTokenFromWeChat(appid string, account Account) (*T
 		// 微信业务错误（如 appid/secret 错误）不重试，直接返回
 		if isFatalWeChatError(err) {
 			logger.Error("微信API返回不可重试的错误", zap.String("appid", appid), zap.Error(err))
+			return nil, err
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
 
@@ -440,6 +449,8 @@ func (m *TokenManager) refreshTokenFromWeChat(appid string, account Account) (*T
 			case <-time.After(retryDelay):
 			case <-ctx.Done():
 				return nil, fmt.Errorf("服务关闭中断刷新: %w", ctx.Err())
+			case <-callCtx.Done():
+				return nil, fmt.Errorf("请求已取消: %w", callCtx.Err())
 			}
 			retryDelay *= 2
 		}
@@ -464,8 +475,33 @@ func isFatalWeChatError(err error) bool {
 	return false
 }
 
-func (m *TokenManager) doRefreshTokenFromWeChat(appid string, account Account, weChatCfg WeChatConfig) (*TokenInfo, error) {
+// sanitizeWeChatError 去除错误文本中的 secret 与 URL 查询串：resty 的网络错误会内嵌完整 URL
+// （含 secret 查询参数），直接透传会泄露到日志与 HTTP 响应
+func sanitizeWeChatError(err error, secret string) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if secret != "" {
+		msg = strings.ReplaceAll(msg, secret, "***")
+	}
+	msg = mURLPattern.ReplaceAllStringFunc(msg, stripURLQuery)
+	return errors.New(msg)
+}
+
+var mURLPattern = regexp.MustCompile(`https?://[^\s"']+`)
+
+func stripURLQuery(rawURL string) string {
+	if u, err := url.Parse(rawURL); err == nil {
+		u.RawQuery = ""
+		return u.String()
+	}
+	return rawURL
+}
+
+func (m *TokenManager) doRefreshTokenFromWeChat(callCtx context.Context, appid string, account Account, weChatCfg WeChatConfig) (*TokenInfo, error) {
 	resp, err := m.client.R().
+		SetContext(callCtx).
 		SetQueryParams(map[string]string{
 			"grant_type": "client_credential",
 			"appid":      account.AppID,
@@ -474,13 +510,14 @@ func (m *TokenManager) doRefreshTokenFromWeChat(appid string, account Account, w
 		Get(weChatCfg.TokenAPI)
 
 	if err != nil {
-		logger.Error("请求微信API失败", zap.String("appid", appid), zap.Error(err))
-		return nil, fmt.Errorf("请求微信API失败: %v", err)
+		sanitized := sanitizeWeChatError(err, account.AppSecret)
+		logger.Error("请求微信API失败", zap.String("appid", appid), zap.Error(sanitized))
+		return nil, fmt.Errorf("请求微信API失败: %v", sanitized)
 	}
 
 	if resp.StatusCode() != http.StatusOK {
 		logger.Error("微信API返回非200", zap.String("appid", appid), zap.Int("status_code", resp.StatusCode()), zap.String("body", resp.String()))
-		return nil, fmt.Errorf("微信API返回错误: status=%d, body=%s", resp.StatusCode(), resp.String())
+		return nil, fmt.Errorf("微信API返回错误: status=%d", resp.StatusCode())
 	}
 
 	var wxResp struct {
@@ -514,6 +551,10 @@ func (m *TokenManager) doRefreshTokenFromWeChat(appid string, account Account, w
 }
 
 func (m *TokenManager) GetAccessToken(appid string) (*TokenInfo, error) {
+	return m.getAccessToken(ctx, appid)
+}
+
+func (m *TokenManager) getAccessToken(callCtx context.Context, appid string) (*TokenInfo, error) {
 	m.mutex.RLock()
 	account, exists := m.accounts[appid]
 	m.mutex.RUnlock()
@@ -537,7 +578,7 @@ func (m *TokenManager) GetAccessToken(appid string) (*TokenInfo, error) {
 	}
 
 	// 第二步：token 硬过期（或不存在），必须同步刷新
-	newToken, err := m.refreshTokenWithLock(appid, account)
+	newToken, err := m.refreshTokenWithLock(callCtx, appid, account, false)
 	if err != nil {
 		return nil, err
 	}
@@ -545,8 +586,9 @@ func (m *TokenManager) GetAccessToken(appid string) (*TokenInfo, error) {
 }
 
 // refreshTokenWithLock 抢分布式锁后刷新 token；未抢到锁的实例在锁等待期内轮询 Redis，
-// 等待持锁者写入新 token，超时则返回错误
-func (m *TokenManager) refreshTokenWithLock(appid string, account Account) (*TokenInfo, error) {
+// 等待持锁者写入新 token，超时则返回错误。
+// force=true 时跳过锁后双重检查（提前刷新场景：缓存 token 仍 usable 但已不新鲜，必须调上游）
+func (m *TokenManager) refreshTokenWithLock(callCtx context.Context, appid string, account Account, force bool) (*TokenInfo, error) {
 	lockSuccess, lockToken, err := m.locker.Lock(appid, tokenLockExpire)
 	if err != nil {
 		return nil, fmt.Errorf("申请分布式锁失败: %w", err)
@@ -555,7 +597,14 @@ func (m *TokenManager) refreshTokenWithLock(appid string, account Account) (*Tok
 	if !lockSuccess {
 		deadline := time.Now().Add(lockWaitTimeout)
 		for time.Now().Before(deadline) {
-			time.Sleep(lockWaitInterval)
+			waitInterval := lockWaitInterval
+			select {
+			case <-time.After(waitInterval):
+			case <-ctx.Done():
+				return nil, fmt.Errorf("服务关闭中断等待: %w", ctx.Err())
+			case <-callCtx.Done():
+				return nil, fmt.Errorf("请求已取消: %w", callCtx.Err())
+			}
 			tokenInfo, err := m.getTokenFromRedis(appid)
 			if err == nil && m.isTokenUsable(tokenInfo) {
 				return tokenInfo, nil
@@ -571,16 +620,28 @@ func (m *TokenManager) refreshTokenWithLock(appid string, account Account) (*Tok
 		}
 	}()
 
-	// 双重检查（防止等待锁期间已被其他节点刷新）
-	tokenInfo, err := m.getTokenFromRedis(appid)
-	if err == nil && m.isTokenUsable(tokenInfo) {
-		return tokenInfo, nil
+	// 双重检查（防止等待锁期间已被其他节点刷新）；提前刷新必须绕过此检查
+	if !force {
+		tokenInfo, err := m.getTokenFromRedis(appid)
+		if err == nil && m.isTokenUsable(tokenInfo) {
+			return tokenInfo, nil
+		}
 	}
 
-	// 最终确认Token失效，调用微信API刷新
-	newToken, err := m.refreshTokenFromWeChat(appid, account)
+	newToken, err := m.refreshTokenFromWeChat(callCtx, appid, account)
 	if err != nil {
 		return nil, err
+	}
+
+	// 锁提交保护：仅当仍持有锁（未被超时抢占）时才写入缓存，防止慢的旧持锁者覆盖新缓存
+	stillOwner, checkErr := m.locker.IsOwner(appid, lockToken)
+	if checkErr != nil {
+		logger.Warn("校验锁持有权失败，放弃写入缓存", zap.String("appid", appid), zap.Error(checkErr))
+		return newToken, nil
+	}
+	if !stillOwner {
+		logger.Warn("锁已过期或被其他节点持有，跳过缓存写入（防止覆盖新缓存）", zap.String("appid", appid))
+		return newToken, nil
 	}
 
 	if saveErr := m.saveTokenToRedis(appid, newToken); saveErr != nil {
@@ -610,7 +671,8 @@ func (m *TokenManager) triggerAsyncRefresh(appid string, account Account) {
 			m.refreshMu.Unlock()
 		}()
 
-		if _, err := m.refreshTokenWithLock(appid, account); err != nil {
+		// force=true：提前刷新场景缓存 token 仍 usable，双重检查会直接返回导致空转，必须强制调上游
+		if _, err := m.refreshTokenWithLock(ctx, appid, account, true); err != nil {
 			logger.Warn("后台异步刷新Token失败", zap.String("appid", appid), zap.Error(err))
 		} else {
 			logger.Info("后台异步刷新Token成功", zap.String("appid", appid))
@@ -660,7 +722,6 @@ func (m *TokenManager) StartAutoRefresh() {
 
 			var wg sync.WaitGroup
 			sem := make(chan struct{}, autoRefreshConcurrency)
-
 			for _, appID := range appIDs {
 				wg.Add(1)
 				sem <- struct{}{}
@@ -736,6 +797,14 @@ else
 end
 `)
 
+// isOwnerScript：校验当前锁持有者是否仍是自己（用于提交前保护，防止慢节点覆盖新缓存）
+var isOwnerScript = redis.NewScript(`
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return 1
+end
+return 0
+`)
+
 type RedisLock struct {
 	client *redis.Client
 	ctx    context.Context
@@ -781,6 +850,15 @@ func (l *RedisLock) Unlock(appid, token string) error {
 			zap.String("appid", appid))
 	}
 	return nil
+}
+
+func (l *RedisLock) IsOwner(appid, token string) (bool, error) {
+	lockKey := fmt.Sprintf("%s:lock:token:%s", getRedisPrefix(), appid)
+	result, err := isOwnerScript.Run(l.ctx, l.client, []string{lockKey}, token).Int()
+	if err != nil {
+		return false, err
+	}
+	return result == 1, nil
 }
 
 // -------------------------- 签名验证工具函数 --------------------------
@@ -1010,7 +1088,7 @@ func getTokenHandler(c *gin.Context) {
 		return
 	}
 
-	tokenInfo, err := manager.GetAccessToken(wechatAppid)
+	tokenInfo, err := manager.getAccessToken(c.Request.Context(), wechatAppid)
 	if err != nil {
 		logger.Error("获取Token失败", zap.String("appid", wechatAppid), zap.Error(err))
 		Fail(c, CodeServerError, fmt.Sprintf("获取Token失败: %s", err.Error()))

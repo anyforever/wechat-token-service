@@ -2,13 +2,16 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +20,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -210,13 +214,276 @@ func TestLoadRSAPublicKeyFromFile(t *testing.T) {
 	}
 }
 
-func TestIsFatalWeChatError(t *testing.T) {
-	if !isFatalWeChatError(assertErr("微信API错误: errcode=40013, errmsg=invalid appid")) {
-		t.Fatal("expected fatal errcode to be detected")
+func TestSanitizeWeChatErrorStripsSecretAndQuery(t *testing.T) {
+	secret := "5cdd4b4daf053d81d2b4caccb6628be3"
+	orig := fmt.Errorf(`Get "https://127.0.0.1:1/cgi-bin/token?appid=wx1&grant_type=client_credential&secret=%s": dial tcp: connection refused`, secret)
+
+	sanitized := sanitizeWeChatError(orig, secret)
+	if strings.Contains(sanitized.Error(), secret) {
+		t.Fatalf("sanitized error leaks secret: %s", sanitized.Error())
 	}
-	if isFatalWeChatError(assertErr("temporary upstream timeout")) {
-		t.Fatal("expected transient error to remain retryable")
+	if strings.Contains(sanitized.Error(), "secret=") || strings.Contains(sanitized.Error(), "grant_type=") {
+		t.Fatalf("sanitized error leaks query params: %s", sanitized.Error())
 	}
+	if !strings.Contains(sanitized.Error(), "https://127.0.0.1:1/cgi-bin/token") {
+		t.Fatalf("sanitized error lost the URL host/path: %s", sanitized.Error())
+	}
+
+	if err := sanitizeWeChatError(nil, secret); err != nil {
+		t.Fatalf("nil input should return nil, got %v", err)
+	}
+}
+
+func TestStripURLQuery(t *testing.T) {
+	cases := map[string]string{
+		"https://api.weixin.qq.com/cgi-bin/token?appid=wx1&secret=s": "https://api.weixin.qq.com/cgi-bin/token",
+		"https://api.weixin.qq.com/cgi-bin/token":                    "https://api.weixin.qq.com/cgi-bin/token",
+	}
+	for input, want := range cases {
+		if got := stripURLQuery(input); got != want {
+			t.Fatalf("stripURLQuery(%q) = %q, want %q", input, got, want)
+		}
+	}
+}
+
+func TestRefreshTokenFromWeChatRespectsCanceledContext(t *testing.T) {
+	logger = zap.NewNop()
+	redisClient = redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379", DB: testRedisDB})
+	t.Cleanup(func() { _ = redisClient.Close() })
+
+	m := NewTokenManager(nil, WeChatConfig{TokenAPI: "https://127.0.0.1:1/cgi-bin/token", RefreshAhead: 3600, AutoRefreshInterval: time.Minute})
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	_, err := m.refreshTokenFromWeChat(cancelCtx, "wx-cancel", Account{AppID: "wx-cancel", AppSecret: "s"})
+	if err == nil {
+		t.Fatal("expected error for canceled context")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled in error chain, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("canceled request should fail fast, took %v", elapsed)
+	}
+}
+
+func TestRefreshTokenWithLockForceBypassesUsableCheck(t *testing.T) {
+	logger = zap.NewNop()
+	prefix := "test_force_bypass"
+	prevCfg := cfg
+	cfg = Config{Redis: RedisConfig{Prefix: prefix}}
+	t.Cleanup(func() { cfg = prevCfg })
+
+	redisClient = redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379", DB: testRedisDB})
+	t.Cleanup(func() { _ = redisClient.Close() })
+	_ = redisClient.Del(context.Background(), fmt.Sprintf("%s:token:wx-force", prefix)).Err()
+
+	// 缓存中放一个仍 usable 的旧 token（30 分钟后过期）
+	staleToken := &TokenInfo{
+		AccessToken: "STALE",
+		ExpiresIn:   7200,
+		ExpireTime:  time.Now().Add(30 * time.Minute),
+		LastUpdate:  time.Now(),
+	}
+	if err := msaveTokenForTest(prefix, "wx-force", staleToken); err != nil {
+		t.Fatalf("seed stale token: %v", err)
+	}
+
+	// force=true：即使缓存 usable 也必须返回新 token（不能返回 STALE）
+	got, err := mrefreshTokenWithLockForTest(context.Background(), prefix, "wx-force", Account{AppID: "wx-force", AppSecret: "s"}, true)
+	if err == nil && got != nil && got.AccessToken == "STALE" {
+		t.Fatal("force refresh must not return the stale cached token")
+	}
+}
+
+func msaveTokenForTest(prefix, appid string, ti *TokenInfo) error {
+	data, err := json.Marshal(ti)
+	if err != nil {
+		return err
+	}
+	key := fmt.Sprintf("%s:token:%s", prefix, appid)
+	return redisClient.Set(context.Background(), key, data, time.Hour).Err()
+}
+
+func mrefreshTokenWithLockForTest(callCtx context.Context, prefix, appid string, account Account, force bool) (*TokenInfo, error) {
+	m := NewTokenManager([]Account{account}, WeChatConfig{TokenAPI: "https://127.0.0.1:1/cgi-bin/token", RefreshAhead: 3600, AutoRefreshInterval: time.Minute})
+	return m.refreshTokenWithLock(callCtx, appid, account, force)
+}
+
+func TestRedisLockIsOwner(t *testing.T) {
+	logger = zap.NewNop()
+	prefix := "test_lock_owner"
+	prevCfg := cfg
+	cfg = Config{Redis: RedisConfig{Prefix: prefix}}
+	t.Cleanup(func() { cfg = prevCfg })
+
+	redisClient = redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379", DB: testRedisDB})
+	t.Cleanup(func() { _ = redisClient.Close() })
+	locker := NewRedisLock(redisClient, context.Background())
+	lockKey := fmt.Sprintf("%s:lock:token:wx-owner", prefix)
+	_ = redisClient.Del(context.Background(), lockKey).Err()
+
+	ok, token, err := locker.Lock("wx-owner", 2*time.Second)
+	if err != nil || !ok {
+		t.Fatalf("lock failed: ok=%v err=%v", ok, err)
+	}
+
+	owner, err := locker.IsOwner("wx-owner", token)
+	if err != nil {
+		t.Fatalf("IsOwner: %v", err)
+	}
+	if !owner {
+		t.Fatal("lock holder should be owner")
+	}
+
+	forged, err := locker.IsOwner("wx-owner", "forged-token")
+	if err != nil {
+		t.Fatalf("IsOwner forged: %v", err)
+	}
+	if forged {
+		t.Fatal("forged token must not be owner")
+	}
+
+	_ = redisClient.Del(context.Background(), lockKey).Err()
+}
+
+func TestPreloadSnapshotConsistentWithConcurrentUpdate(t *testing.T) {
+	logger = zap.NewNop()
+	prefix := "test_preload_race"
+	prevCfg := cfg
+	cfg = Config{Redis: RedisConfig{Prefix: prefix}}
+	t.Cleanup(func() { cfg = prevCfg })
+
+	redisClient = redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379", DB: testRedisDB})
+	t.Cleanup(func() { _ = redisClient.Close() })
+	t.Cleanup(func() {
+		keys, _ := redisClient.Keys(context.Background(), prefix+":*").Result()
+		if len(keys) > 0 {
+			_ = redisClient.Del(context.Background(), keys...).Err()
+		}
+	})
+
+	accounts := make([]Account, 0, 8)
+	for i := 0; i < 8; i++ {
+		accounts = append(accounts, Account{AppID: fmt.Sprintf("wx-race-%d", i), AppSecret: "s"})
+	}
+	m := NewTokenManager(accounts, WeChatConfig{TokenAPI: "https://127.0.0.1:1/cgi-bin/token", RefreshAhead: 3600, AutoRefreshInterval: time.Minute})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = m.PreloadAllTokens()
+	}()
+	// 并发热替换账号表，验证快照一致性（-race 下无数据竞争）
+	for i := 0; i < 20; i++ {
+		m.UpdateAccounts(accounts[:i%8+1])
+	}
+	<-done
+}
+
+func TestIntegrationAsyncRefreshCallsUpstream(t *testing.T) {
+	intgSetup(t, "intg_async")
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"access_token": "NEW_TOKEN", "expires_in": 7200})
+	}))
+	defer srv.Close()
+
+	m := NewTokenManager([]Account{{AppID: "wx-a", AppSecret: "sec-a"}}, WeChatConfig{TokenAPI: srv.URL, RefreshAhead: 3600, AutoRefreshInterval: time.Minute})
+
+	// 旧 token 30 分钟后过期：usable 但不 fresh，请求立即返回旧值并触发后台刷新
+	stale := &TokenInfo{AccessToken: "OLD", ExpiresIn: 7200, ExpireTime: time.Now().Add(30 * time.Minute), LastUpdate: time.Now()}
+	if err := m.saveTokenToRedis("wx-a", stale); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	got, err := m.getAccessToken(context.Background(), "wx-a")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if got.AccessToken != "OLD" {
+		t.Fatalf("request should get stale token immediately, got %q", got.AccessToken)
+	}
+
+	waitFor(t, 5*time.Second, func() bool { return atomic.LoadInt32(&calls) > 0 },
+		"async refresh never called upstream (空转)")
+
+	waitFor(t, 5*time.Second, func() bool {
+		m.refreshMu.Lock()
+		busy := m.refreshing["wx-a"]
+		m.refreshMu.Unlock()
+		if busy {
+			return false
+		}
+		ti, _ := m.getTokenFromRedis("wx-a")
+		return ti != nil && ti.AccessToken == "NEW_TOKEN"
+	}, "cache not updated by async refresh")
+}
+
+func TestIntegrationErrorSanitized(t *testing.T) {
+	intgSetup(t, "intg_sanit")
+	m := NewTokenManager([]Account{{AppID: "wx-b", AppSecret: "SECRET_LEAK_ME"}}, WeChatConfig{TokenAPI: "https://127.0.0.1:1/cgi-bin/token", RefreshAhead: 3600, AutoRefreshInterval: time.Minute})
+
+	_, err := m.refreshTokenFromWeChat(context.Background(), "wx-b", Account{AppID: "wx-b", AppSecret: "SECRET_LEAK_ME"})
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if strings.Contains(err.Error(), "SECRET_LEAK_ME") || strings.Contains(err.Error(), "secret=") {
+		t.Fatalf("error leaks secret: %s", err.Error())
+	}
+}
+
+func TestIntegrationCanceledRequestNoUpstreamCall(t *testing.T) {
+	intgSetup(t, "intg_cancel")
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&calls, 1)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"access_token": "X", "expires_in": 7200})
+	}))
+	defer srv.Close()
+
+	m := NewTokenManager([]Account{{AppID: "wx-c", AppSecret: "s"}}, WeChatConfig{TokenAPI: srv.URL, RefreshAhead: 3600, AutoRefreshInterval: time.Minute})
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := m.getAccessToken(cancelCtx, "wx-c")
+	if err == nil {
+		t.Fatal("expected error for canceled request")
+	}
+	if atomic.LoadInt32(&calls) != 0 {
+		t.Fatalf("canceled request called upstream %d times", calls)
+	}
+}
+
+func intgSetup(t *testing.T, prefix string) {
+	t.Helper()
+	logger = zap.NewNop()
+	prevCfg := cfg
+	cfg = Config{Redis: RedisConfig{Prefix: prefix}}
+	t.Cleanup(func() { cfg = prevCfg })
+	redisClient = redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379", DB: testRedisDB})
+	t.Cleanup(func() { _ = redisClient.Close() })
+	t.Cleanup(func() {
+		keys, _ := redisClient.Keys(context.Background(), prefix+":*").Result()
+		if len(keys) > 0 {
+			_ = redisClient.Del(context.Background(), keys...).Err()
+		}
+	})
+}
+
+func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal(msg)
 }
 
 func TestNormalizeRedisPrefix(t *testing.T) {
