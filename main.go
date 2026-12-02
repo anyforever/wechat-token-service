@@ -44,6 +44,14 @@ const (
 	maxRefreshRetries  = 3
 	tokenLockExpire    = 75 * time.Second
 	signatureClockSkew = 5 * time.Minute
+
+	// tokenUsableMargin：距硬过期不足该值时视为不可用的安全边界
+	tokenUsableMargin = 60 * time.Second
+	lockWaitInterval  = 250 * time.Millisecond
+	lockWaitTimeout   = 3 * time.Second
+	// asyncRefreshCooldown：防止刷新窗口内的请求风暴触发高频微信调用
+	asyncRefreshCooldown   = 2 * time.Minute
+	autoRefreshConcurrency = 10
 )
 
 // -------------------------- 统一响应结构体 --------------------------
@@ -55,11 +63,12 @@ type Response struct {
 
 // -------------------------- 错误码常量 --------------------------
 const (
-	CodeSuccess      = 200
-	CodeUnauthorized = 401
-	CodeForbidden    = 403
-	CodeParamError   = 422
-	CodeServerError  = 500
+	CodeSuccess            = 200
+	CodeUnauthorized       = 401
+	CodeForbidden          = 403
+	CodeParamError         = 422
+	CodeServerError        = 500
+	CodeServiceUnavailable = 503
 )
 
 // -------------------------- 配置结构体 --------------------------
@@ -113,7 +122,6 @@ type rotatingWriteCloser interface {
 type dailyRotateWriter struct {
 	dir           string
 	baseName      string
-	perm          fs.FileMode
 	retentionDays int
 	now           func() time.Time
 	currentDay    string
@@ -154,6 +162,7 @@ var (
 	ctx, ctxCancel = context.WithCancel(context.Background())
 	rsaPublicKey   *rsa.PublicKey
 	configBaseDir  string
+	nodeID         string
 	clientCache    map[string]APIClient
 	clientMutex    sync.RWMutex
 
@@ -184,12 +193,16 @@ func Success(c *gin.Context, data interface{}) {
 func Fail(c *gin.Context, code int, msg string) {
 	httpCode := http.StatusOK
 	switch code {
-	case CodeUnauthorized, CodeForbidden:
+	case CodeUnauthorized:
+		httpCode = http.StatusUnauthorized
+	case CodeForbidden:
 		httpCode = http.StatusForbidden
 	case CodeParamError:
 		httpCode = http.StatusUnprocessableEntity
 	case CodeServerError:
 		httpCode = http.StatusInternalServerError
+	case CodeServiceUnavailable:
+		httpCode = http.StatusServiceUnavailable
 	}
 
 	c.JSON(httpCode, Response{
@@ -201,25 +214,30 @@ func Fail(c *gin.Context, code int, msg string) {
 
 // -------------------------- Token管理器 --------------------------
 type TokenManager struct {
-	accounts          map[string]Account
-	mutex             sync.RWMutex
-	client            *resty.Client
-	weChatConfig      WeChatConfig
-	configMutex       sync.RWMutex
-	autoRefreshTicker *time.Ticker
-	tickerMutex       sync.Mutex
-	locker            *RedisLock
-	isPreheating      bool
-	Version           string // 添加版本字段，用于记录当前版本
+	accounts     map[string]Account
+	mutex        sync.RWMutex
+	client       *resty.Client
+	weChatConfig WeChatConfig
+	configMutex  sync.RWMutex
+	tickerMutex  sync.Mutex
+	// autoRefreshDone 关闭时通知当前自动刷新循环退出（热重载重启与进程关停，避免 goroutine 泄漏）
+	autoRefreshDone chan struct{}
+	locker          *RedisLock
+
+	// 后台异步刷新（stale-while-revalidate）去重与冷却
+	refreshMu     sync.Mutex
+	refreshing    map[string]bool
+	lastTriggerAt map[string]time.Time
 }
 
 func NewTokenManager(accounts []Account, weChatConfig WeChatConfig) *TokenManager {
 	m := &TokenManager{
-		accounts:     make(map[string]Account),
-		client:       resty.New().SetTimeout(requestTimeout),
-		weChatConfig: weChatConfig,
-		locker:       NewRedisLock(redisClient, ctx),
-		Version:      Version, // 初始化版本
+		accounts:      make(map[string]Account),
+		client:        resty.New().SetTimeout(requestTimeout),
+		weChatConfig:  weChatConfig,
+		locker:        NewRedisLock(redisClient, ctx),
+		refreshing:    make(map[string]bool),
+		lastTriggerAt: make(map[string]time.Time),
 	}
 
 	for _, acc := range accounts {
@@ -251,12 +269,11 @@ func (m *TokenManager) UpdateAccounts(accounts []Account) {
 // 更新微信配置
 func (m *TokenManager) UpdateWeChatConfig(config WeChatConfig) {
 	m.configMutex.Lock()
-	defer m.configMutex.Unlock()
-
 	oldConfig := m.weChatConfig
 	m.weChatConfig.RefreshAhead = config.RefreshAhead
 	m.weChatConfig.AutoRefreshInterval = config.AutoRefreshInterval
 	m.weChatConfig.TokenAPI = config.TokenAPI
+	m.configMutex.Unlock()
 
 	m.restartAutoRefresh()
 
@@ -275,31 +292,17 @@ func (m *TokenManager) GetWeChatConfig() WeChatConfig {
 }
 
 func (m *TokenManager) restartAutoRefresh() {
-	m.tickerMutex.Lock()
-	defer m.tickerMutex.Unlock()
-
-	if m.autoRefreshTicker != nil {
-		m.autoRefreshTicker.Stop()
-	}
-
-	go m.StartAutoRefresh()
+	m.StopAutoRefresh()
+	m.StartAutoRefresh()
 }
 
 // 预加载所有公众号Token
 func (m *TokenManager) PreloadAllTokens() error {
-	m.isPreheating = true
-	defer func() { m.isPreheating = false }()
-
 	logger.Info("开始预加载所有公众号Token（预热模式）")
-
-	// 使用独立的预热前缀，不修改全局配置
-	cfgMutex.RLock()
-	preheatPrefix := fmt.Sprintf("%s_preheat", cfg.Redis.Prefix)
-	cfgMutex.RUnlock()
 
 	var wg sync.WaitGroup
 	errChan := make(chan error, len(m.accounts))
-	sem := make(chan struct{}, 10)
+	sem := make(chan struct{}, autoRefreshConcurrency)
 
 	m.mutex.RLock()
 	appIDs := make([]string, 0, len(m.accounts))
@@ -317,7 +320,9 @@ func (m *TokenManager) PreloadAllTokens() error {
 			defer func() { <-sem }()
 
 			logger.Info("预加载Token", zap.String("appid", aid))
-			_, err := m.getAccessTokenWithPrefix(aid, preheatPrefix)
+			// 预热直接使用正式 key：启动期 readiness 尚未放行流量，不存在竞争；
+			// 正式 key 已有有效 token 时直接复用，避免每次重启烧微信配额
+			_, err := m.GetAccessToken(aid)
 			if err != nil {
 				errMsg := fmt.Sprintf("预加载Token失败: appid=%s, err=%v", aid, err)
 				logger.Error(errMsg)
@@ -349,16 +354,7 @@ func (m *TokenManager) PreloadAllTokens() error {
 }
 
 func (m *TokenManager) getTokenFromRedis(appid string) (*TokenInfo, error) {
-	return m.getTokenFromRedisWithPrefix(appid, "")
-}
-
-func (m *TokenManager) getTokenFromRedisWithPrefix(appid, prefix string) (*TokenInfo, error) {
-	if prefix == "" {
-		cfgMutex.RLock()
-		prefix = cfg.Redis.Prefix
-		cfgMutex.RUnlock()
-	}
-	key := fmt.Sprintf("%s:token:%s", prefix, appid)
+	key := fmt.Sprintf("%s:token:%s", getRedisPrefix(), appid)
 	data, err := redisClient.Get(ctx, key).Bytes()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
@@ -378,16 +374,7 @@ func (m *TokenManager) getTokenFromRedisWithPrefix(appid, prefix string) (*Token
 }
 
 func (m *TokenManager) saveTokenToRedis(appid string, tokenInfo *TokenInfo) error {
-	return m.saveTokenToRedisWithPrefix(appid, tokenInfo, "")
-}
-
-func (m *TokenManager) saveTokenToRedisWithPrefix(appid string, tokenInfo *TokenInfo, prefix string) error {
-	if prefix == "" {
-		cfgMutex.RLock()
-		prefix = cfg.Redis.Prefix
-		cfgMutex.RUnlock()
-	}
-	key := fmt.Sprintf("%s:token:%s", prefix, appid)
+	key := fmt.Sprintf("%s:token:%s", getRedisPrefix(), appid)
 	data, err := json.Marshal(tokenInfo)
 	if err != nil {
 		logger.Error("序列化token失败", zap.String("appid", appid), zap.Error(err))
@@ -403,11 +390,19 @@ func (m *TokenManager) saveTokenToRedisWithPrefix(appid string, tokenInfo *Token
 	return nil
 }
 
-func (m *TokenManager) isTokenValid(tokenInfo *TokenInfo) bool {
+// isTokenUsable 判断 token 是否仍可对外提供（距硬过期保留 tokenUsableMargin 安全边界）
+func (m *TokenManager) isTokenUsable(tokenInfo *TokenInfo) bool {
 	if tokenInfo == nil || tokenInfo.AccessToken == "" {
 		return false
 	}
+	return time.Now().Before(tokenInfo.ExpireTime.Add(-tokenUsableMargin))
+}
 
+// isTokenFresh 判断 token 是否无需刷新（未进入提前刷新窗口）
+func (m *TokenManager) isTokenFresh(tokenInfo *TokenInfo) bool {
+	if !m.isTokenUsable(tokenInfo) {
+		return false
+	}
 	weChatCfg := m.GetWeChatConfig()
 	refreshTime := tokenInfo.ExpireTime.Add(-time.Second * time.Duration(weChatCfg.RefreshAhead))
 	return time.Now().Before(refreshTime)
@@ -440,13 +435,18 @@ func (m *TokenManager) refreshTokenFromWeChat(appid string, account Account) (*T
 				zap.Int("max_retries", maxRetries),
 				zap.Duration("retry_after", retryDelay),
 				zap.Error(err))
-			time.Sleep(retryDelay)
-			retryDelay *= 2 // 指数退避
+
+			select {
+			case <-time.After(retryDelay):
+			case <-ctx.Done():
+				return nil, fmt.Errorf("服务关闭中断刷新: %w", ctx.Err())
+			}
+			retryDelay *= 2
 		}
 	}
 
 	logger.Error("微信API请求重试耗尽", zap.String("appid", appid), zap.Int("retries", maxRetries), zap.Error(lastErr))
-	return nil, fmt.Errorf("微信API请求失败（重试 %d 次后放弃）: %v", maxRetries, lastErr)
+	return nil, fmt.Errorf("微信API请求失败（重试 %d 次后放弃）: %w", maxRetries, lastErr)
 }
 
 // isFatalWeChatError 判断是否为微信业务层不可重试错误（如 appid/secret 配置错误）
@@ -514,11 +514,6 @@ func (m *TokenManager) doRefreshTokenFromWeChat(appid string, account Account, w
 }
 
 func (m *TokenManager) GetAccessToken(appid string) (*TokenInfo, error) {
-	return m.getAccessTokenWithPrefix(appid, "")
-}
-
-// getAccessTokenWithPrefix 支持指定 Redis 前缀，供预热等场景隔离存储使用
-func (m *TokenManager) getAccessTokenWithPrefix(appid, prefix string) (*TokenInfo, error) {
 	m.mutex.RLock()
 	account, exists := m.accounts[appid]
 	m.mutex.RUnlock()
@@ -528,36 +523,45 @@ func (m *TokenManager) getAccessTokenWithPrefix(appid, prefix string) (*TokenInf
 		return nil, fmt.Errorf("公众号配置不存在: %s", appid)
 	}
 
-	// 第一步：从Redis读取Token
-	tokenInfo, err := m.getTokenFromRedisWithPrefix(appid, prefix)
+	tokenInfo, err := m.getTokenFromRedis(appid)
 	if err != nil {
 		logger.Warn("从Redis获取Token失败", zap.String("appid", appid), zap.Error(err))
 	}
 
-	// 第二步：检查Token是否有效，有效则直接返回
-	if m.isTokenValid(tokenInfo) {
+	// 第一步：token 仍可对外提供。若已进入提前刷新窗口则后台异步刷新（stale-while-revalidate），请求本身不被刷新阻塞
+	if m.isTokenUsable(tokenInfo) {
+		if !m.isTokenFresh(tokenInfo) {
+			m.triggerAsyncRefresh(appid, account)
+		}
 		return tokenInfo, nil
 	}
 
-	// 第三步：Token失效，申请分布式锁准备刷新
-	lockExpire := tokenLockExpire
-	lockSuccess, lockToken, err := m.locker.Lock(appid, lockExpire)
+	// 第二步：token 硬过期（或不存在），必须同步刷新
+	newToken, err := m.refreshTokenWithLock(appid, account)
 	if err != nil {
-		return nil, fmt.Errorf("申请分布式锁失败: %v", err)
+		return nil, err
+	}
+	return newToken, nil
+}
+
+// refreshTokenWithLock 抢分布式锁后刷新 token；未抢到锁的实例在锁等待期内轮询 Redis，
+// 等待持锁者写入新 token，超时则返回错误
+func (m *TokenManager) refreshTokenWithLock(appid string, account Account) (*TokenInfo, error) {
+	lockSuccess, lockToken, err := m.locker.Lock(appid, tokenLockExpire)
+	if err != nil {
+		return nil, fmt.Errorf("申请分布式锁失败: %w", err)
 	}
 
-	// 未拿到锁：等待1秒后重新读取Redis（此时可能已被其他节点刷新）
 	if !lockSuccess {
-		logger.Debug("未拿到分布式锁，等待后重试读取Token", zap.String("appid", appid))
-		time.Sleep(1 * time.Second)
-		tokenInfo, err = m.getTokenFromRedisWithPrefix(appid, prefix)
-		if err != nil {
-			return nil, fmt.Errorf("等待锁释放后读取Token失败: %v", err)
+		deadline := time.Now().Add(lockWaitTimeout)
+		for time.Now().Before(deadline) {
+			time.Sleep(lockWaitInterval)
+			tokenInfo, err := m.getTokenFromRedis(appid)
+			if err == nil && m.isTokenUsable(tokenInfo) {
+				return tokenInfo, nil
+			}
 		}
-		if !m.isTokenValid(tokenInfo) {
-			return nil, fmt.Errorf("等待锁释放后Token仍然无效（appid=%s），请稍后重试", appid)
-		}
-		return tokenInfo, nil
+		return nil, fmt.Errorf("等待其他节点刷新Token超时（appid=%s），请稍后重试", appid)
 	}
 
 	// 拿到锁：确保解锁（即使panic也能释放）
@@ -567,9 +571,9 @@ func (m *TokenManager) getAccessTokenWithPrefix(appid, prefix string) (*TokenInf
 		}
 	}()
 
-	// 再次检查Redis（防止等待期间已被其他节点刷新）
-	tokenInfo, err = m.getTokenFromRedisWithPrefix(appid, prefix)
-	if err == nil && m.isTokenValid(tokenInfo) {
+	// 双重检查（防止等待锁期间已被其他节点刷新）
+	tokenInfo, err := m.getTokenFromRedis(appid)
+	if err == nil && m.isTokenUsable(tokenInfo) {
 		return tokenInfo, nil
 	}
 
@@ -579,8 +583,7 @@ func (m *TokenManager) getAccessTokenWithPrefix(appid, prefix string) (*TokenInf
 		return nil, err
 	}
 
-	// 统一保存到当前使用的 prefix（默认正式 key，预热时为 preheat key），避免双写
-	if saveErr := m.saveTokenToRedisWithPrefix(appid, newToken, prefix); saveErr != nil {
+	if saveErr := m.saveTokenToRedis(appid, newToken); saveErr != nil {
 		logger.Warn("保存Token到Redis失败", zap.String("appid", appid), zap.Error(saveErr))
 	} else {
 		logger.Info("刷新Token成功", zap.String("appid", appid), zap.Time("expire_time", newToken.ExpireTime))
@@ -589,19 +592,53 @@ func (m *TokenManager) getAccessTokenWithPrefix(appid, prefix string) (*TokenInf
 	return newToken, nil
 }
 
-// 自动刷新逻辑：仅主节点执行刷新
+// triggerAsyncRefresh 后台异步刷新（去重 + 冷却），不阻塞请求
+func (m *TokenManager) triggerAsyncRefresh(appid string, account Account) {
+	m.refreshMu.Lock()
+	if m.refreshing[appid] || time.Since(m.lastTriggerAt[appid]) < asyncRefreshCooldown {
+		m.refreshMu.Unlock()
+		return
+	}
+	m.refreshing[appid] = true
+	m.refreshMu.Unlock()
+
+	go func() {
+		defer func() {
+			m.refreshMu.Lock()
+			delete(m.refreshing, appid)
+			m.lastTriggerAt[appid] = time.Now()
+			m.refreshMu.Unlock()
+		}()
+
+		if _, err := m.refreshTokenWithLock(appid, account); err != nil {
+			logger.Warn("后台异步刷新Token失败", zap.String("appid", appid), zap.Error(err))
+		} else {
+			logger.Info("后台异步刷新Token成功", zap.String("appid", appid))
+		}
+	}()
+}
+
+// 自动刷新：仅主节点执行
+// 前置条件：若已有循环在跑，须先 StopAutoRefresh（restartAutoRefresh 已保证配对）
 func (m *TokenManager) StartAutoRefresh() {
 	m.tickerMutex.Lock()
+	m.autoRefreshDone = make(chan struct{})
+	done := m.autoRefreshDone
 	weChatCfg := m.GetWeChatConfig()
-	m.autoRefreshTicker = time.NewTicker(weChatCfg.AutoRefreshInterval)
-	ticker := m.autoRefreshTicker
+	ticker := time.NewTicker(weChatCfg.AutoRefreshInterval)
 	m.tickerMutex.Unlock()
 
 	logger.Info("自动刷新定时器已启动", zap.Duration("interval", weChatCfg.AutoRefreshInterval))
 
 	go func() {
 		defer ticker.Stop()
-		for range ticker.C {
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+			}
+
 			isMaster, err := m.electMaster()
 			if err != nil {
 				logger.Error("主节点选举失败", zap.Error(err))
@@ -622,7 +659,7 @@ func (m *TokenManager) StartAutoRefresh() {
 			m.mutex.RUnlock()
 
 			var wg sync.WaitGroup
-			sem := make(chan struct{}, 10)
+			sem := make(chan struct{}, autoRefreshConcurrency)
 
 			for _, appID := range appIDs {
 				wg.Add(1)
@@ -646,14 +683,44 @@ func (m *TokenManager) StartAutoRefresh() {
 	}()
 }
 
-// 主节点选举：锁的有效期仅覆盖一个刷新周期，宕机后下一周期其他节点可自动接管
+// StopAutoRefresh 停止当前自动刷新循环（进程关停与配置热重载时调用，防止 goroutine 泄漏）
+func (m *TokenManager) StopAutoRefresh() {
+	m.tickerMutex.Lock()
+	defer m.tickerMutex.Unlock()
+	if m.autoRefreshDone != nil {
+		select {
+		case <-m.autoRefreshDone:
+		default:
+			close(m.autoRefreshDone)
+		}
+	}
+}
+
+// renewMasterScript：持有者原子续期；非持有者不写入（返回0），保证锁不被误抢
+var renewMasterScript = redis.NewScript(`
+if redis.call("get", KEYS[1]) == ARGV[1] then
+    return redis.call("pexpire", KEYS[1], ARGV[2])
+end
+return 0
+`)
+
+// electMaster 主节点选举：value 存节点唯一标识。持有者续期（pexpire），
+// 其他节点 SetNX 抢占；主节点宕机后锁过期，其他节点下一轮自动接管
 func (m *TokenManager) electMaster() (bool, error) {
 	masterKey := fmt.Sprintf("%s:lock:master", getRedisPrefix())
-	// 锁有效期 = 刷新间隔 + 30秒缓冲，仅覆盖当前轮次，避免主节点宕机后长时间无法切换
 	masterExpire := m.GetWeChatConfig().AutoRefreshInterval + 30*time.Second
-	res, err := redisClient.SetNX(ctx, masterKey, "1", masterExpire).Result()
+	if nodeID == "" {
+		nodeID = genLockToken()
+	}
+
+	renewed, err := renewMasterScript.Run(ctx, redisClient, []string{masterKey}, nodeID, masterExpire.Milliseconds()).Int()
+	if err == nil && renewed == 1 {
+		return true, nil
+	}
+
+	res, err := redisClient.SetNX(ctx, masterKey, nodeID, masterExpire).Result()
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("主节点选举失败: %w", err)
 	}
 	return res, nil
 }
@@ -847,7 +914,7 @@ func readinessMiddleware() gin.HandlerFunc {
 		readyMutex.RUnlock()
 
 		if !ready {
-			Fail(c, CodeServerError, "服务正在预热中，请稍后重试")
+			Fail(c, CodeServiceUnavailable, "服务正在预热中，请稍后重试")
 			c.Abort()
 			return
 		}
@@ -895,14 +962,14 @@ func rsaAuthMiddleware() gin.HandlerFunc {
 
 // -------------------------- HTTP处理器 --------------------------
 func healthHandler(c *gin.Context) {
-	readyMutex.RLock()
-	ready := serverReady
-	readyMutex.RUnlock()
-
 	cfgMutex.RLock()
 	accountCount := len(cfg.Accounts)
 	clientCount := len(cfg.API.Clients)
 	cfgMutex.RUnlock()
+
+	readyMutex.RLock()
+	ready := serverReady
+	readyMutex.RUnlock()
 
 	healthData := gin.H{
 		"status":        "healthy",
@@ -915,6 +982,25 @@ func healthHandler(c *gin.Context) {
 	}
 
 	Success(c, healthData)
+}
+
+func livezHandler(c *gin.Context) {
+	c.Status(http.StatusOK)
+	c.Writer.WriteHeaderNow()
+}
+
+func readyzHandler(c *gin.Context) {
+	readyMutex.RLock()
+	ready := serverReady
+	readyMutex.RUnlock()
+
+	if !ready {
+		c.Status(http.StatusServiceUnavailable)
+		c.Writer.WriteHeaderNow()
+		return
+	}
+	c.Status(http.StatusOK)
+	c.Writer.WriteHeaderNow()
 }
 
 func getTokenHandler(c *gin.Context) {
@@ -1081,12 +1167,12 @@ func reloadConfig(configPath string) error {
 		return nil
 	}
 
-	allowedChanges := make(map[string]interface{})
+	allowedKeys := make([]string, 0, len(changes))
 	var deniedChanges []string
 
-	for key, value := range changes {
+	for key := range changes {
 		if isChangeInWhitelist(key) {
-			allowedChanges[key] = value
+			allowedKeys = append(allowedKeys, key)
 		} else {
 			deniedChanges = append(deniedChanges, key)
 		}
@@ -1096,7 +1182,7 @@ func reloadConfig(configPath string) error {
 		logger.Warn("配置变更项不在热重载白名单内，已忽略", zap.Strings("denied_changes", deniedChanges))
 	}
 
-	if len(allowedChanges) == 0 {
+	if len(allowedKeys) == 0 {
 		return nil
 	}
 
@@ -1114,8 +1200,9 @@ func reloadConfig(configPath string) error {
 	manager.UpdateAccounts(newCfg.Accounts)
 	manager.UpdateWeChatConfig(newCfg.WeChat)
 
+	// 只记录变更项名称，不记录配置值（accounts/clients 含明文密钥，禁止写入日志）
 	logger.Info("配置热重载成功",
-		zap.Any("allowed_changes", allowedChanges),
+		zap.Strings("allowed_changes", allowedKeys),
 		zap.Strings("denied_changes", deniedChanges),
 		zap.String("update_time", time.Now().Format(time.RFC3339)))
 
@@ -1193,14 +1280,13 @@ func buildDailyLogFilePath(dir, baseName string, now time.Time) string {
 	return filepath.Join(dir, fmt.Sprintf("%s-%s.log", baseName, datePart))
 }
 
-func newDailyRotateWriter(dir, baseName string, perm fs.FileMode, retentionDays int, now func() time.Time) (*dailyRotateWriter, error) {
+func newDailyRotateWriter(dir, baseName string, retentionDays int, now func() time.Time) (*dailyRotateWriter, error) {
 	if now == nil {
 		now = time.Now
 	}
 	writer := &dailyRotateWriter{
 		dir:           dir,
 		baseName:      baseName,
-		perm:          perm,
 		retentionDays: retentionDays,
 		now:           now,
 	}
@@ -1237,16 +1323,19 @@ func (w *dailyRotateWriter) Rotate() error {
 	return w.rotateAt(w.now())
 }
 
+const logDirPerm fs.FileMode = 0o755
+const logFilePerm fs.FileMode = 0o644
+
 func (w *dailyRotateWriter) rotateAt(now time.Time) error {
 	day := now.Format("2006-01-02")
 	if w.file != nil && w.currentDay == day {
 		return nil
 	}
-	if err := os.MkdirAll(w.dir, w.perm); err != nil {
+	if err := os.MkdirAll(w.dir, logDirPerm); err != nil {
 		return err
 	}
 	path := buildDailyLogFilePath(w.dir, w.baseName, now)
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, w.perm)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, logFilePerm)
 	if err != nil {
 		return err
 	}
@@ -1306,7 +1395,7 @@ func buildLogWriteSyncer(loggerCfg LoggerConfig) (zapcore.WriteSyncer, io.Closer
 
 	info, err := os.Stat(cleanPath)
 	if err == nil && info.IsDir() {
-		writer, err := newDailyRotateWriter(cleanPath, "wechat-token-manager", 0o755, loggerCfg.RetentionDays, time.Now)
+		writer, err := newDailyRotateWriter(cleanPath, "wechat-token-manager", loggerCfg.RetentionDays, time.Now)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1316,7 +1405,7 @@ func buildLogWriteSyncer(loggerCfg LoggerConfig) (zapcore.WriteSyncer, io.Closer
 		return nil, nil, err
 	}
 	if filepath.Ext(cleanPath) == "" {
-		writer, err := newDailyRotateWriter(cleanPath, "wechat-token-manager", 0o755, loggerCfg.RetentionDays, time.Now)
+		writer, err := newDailyRotateWriter(cleanPath, "wechat-token-manager", loggerCfg.RetentionDays, time.Now)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1532,19 +1621,26 @@ func main() {
 	r := gin.New()
 
 	r.Use(gin.Recovery())
-	r.Use(readinessMiddleware())
 
-	// 公开路由：不需要鉴权（用于负载均衡/K8s 探针等）
-	open := r.Group("/api/v1")
+	// 探针路由：不鉴权、不受 readiness 限制，供负载均衡/K8s 存活与就绪探针使用
+	probe := r.Group("/probe")
 	{
-		open.GET("/health", healthHandler)
+		probe.GET("/livez", livezHandler)
+		probe.GET("/readyz", readyzHandler)
 	}
 
-	// 受保护路由：需要 RSA 签名鉴权
+	r.Use(readinessMiddleware())
+
 	v1 := r.Group("/api/v1")
-	v1.Use(rsaAuthMiddleware())
 	{
-		v1.GET("/wechat/token", getTokenHandler)
+		v1.GET("/health", healthHandler)
+
+		// 受保护路由：需要 RSA 签名鉴权
+		authed := v1.Group("")
+		authed.Use(rsaAuthMiddleware())
+		{
+			authed.GET("/wechat/token", getTokenHandler)
+		}
 	}
 
 	// 12. 启动HTTP服务
@@ -1573,14 +1669,10 @@ func main() {
 
 	logger.Info("开始关闭服务...")
 
-	// 取消全局 ctx，使所有 Redis 操作（含 RedisLock）感知关闭信号
+	// 取消全局 ctx：使所有 Redis 操作、刷新重试与 RedisLock 感知关闭信号
 	ctxCancel()
 
-	manager.tickerMutex.Lock()
-	if manager.autoRefreshTicker != nil {
-		manager.autoRefreshTicker.Stop()
-	}
-	manager.tickerMutex.Unlock()
+	manager.StopAutoRefresh()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

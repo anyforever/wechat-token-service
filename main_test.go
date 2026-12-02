@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -9,6 +10,8 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,8 +19,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"gopkg.in/yaml.v3"
 )
+
+const testRedisDB = 15
 
 func TestNormalizeConfigPathReturnsAbsolutePath(t *testing.T) {
 	configPath, err := normalizeConfigPath("config/config.yaml")
@@ -238,7 +247,7 @@ func TestDailyRotateWriterCleanupExpired(t *testing.T) {
 	if err := os.WriteFile(buildDailyLogFilePath(logDir, "wechat-token-manager", removeDay), []byte("remove"), 0o644); err != nil {
 		t.Fatalf("seed remove log: %v", err)
 	}
-	writer, err := newDailyRotateWriter(logDir, "wechat-token-manager", 0o755, 2, func() time.Time { return now })
+	writer, err := newDailyRotateWriter(logDir, "wechat-token-manager", 2, func() time.Time { return now })
 	if err != nil {
 		t.Fatalf("new daily rotate writer: %v", err)
 	}
@@ -262,7 +271,7 @@ func TestDailyRotateWriterKeepsAllLogsWhenRetentionDisabled(t *testing.T) {
 	if err := os.WriteFile(oldPath, []byte("keep"), 0o644); err != nil {
 		t.Fatalf("seed old log: %v", err)
 	}
-	writer, err := newDailyRotateWriter(logDir, "wechat-token-manager", 0o755, 0, func() time.Time { return now })
+	writer, err := newDailyRotateWriter(logDir, "wechat-token-manager", 0, func() time.Time { return now })
 	if err != nil {
 		t.Fatalf("new daily rotate writer: %v", err)
 	}
@@ -273,6 +282,162 @@ func TestDailyRotateWriterKeepsAllLogsWhenRetentionDisabled(t *testing.T) {
 	if _, err := os.Stat(oldPath); err != nil {
 		t.Fatalf("expected old log to remain: %v", err)
 	}
+}
+
+func TestDailyRotateWriterFileHasNoExecBits(t *testing.T) {
+	logDir := t.TempDir()
+	now := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	writer, err := newDailyRotateWriter(logDir, "wechat-token-manager", 0, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("new daily rotate writer: %v", err)
+	}
+	t.Cleanup(func() { _ = writer.Close() })
+	if _, err := writer.Write([]byte("entry")); err != nil {
+		t.Fatalf("write log: %v", err)
+	}
+
+	info, err := os.Stat(buildDailyLogFilePath(logDir, "wechat-token-manager", now))
+	if err != nil {
+		t.Fatalf("stat log file: %v", err)
+	}
+	if info.Mode().Perm()&0o111 != 0 {
+		t.Fatalf("expected log file without exec bits, got %v", info.Mode().Perm())
+	}
+}
+
+func TestTokenUsableAndFreshSemantics(t *testing.T) {
+	logger = zap.NewNop()
+	m := NewTokenManager(nil, WeChatConfig{RefreshAhead: 3600})
+
+	now := time.Now()
+	expired := &TokenInfo{AccessToken: "t", ExpireTime: now.Add(-time.Minute)}
+	if m.isTokenUsable(expired) {
+		t.Fatal("expected expired token to be unusable")
+	}
+
+	withinMargin := &TokenInfo{AccessToken: "t", ExpireTime: now.Add(30 * time.Second)}
+	if m.isTokenUsable(withinMargin) {
+		t.Fatal("expected token within usable margin to be unusable")
+	}
+
+	inRefreshWindow := &TokenInfo{AccessToken: "t", ExpireTime: now.Add(30 * time.Minute)}
+	if !m.isTokenUsable(inRefreshWindow) {
+		t.Fatal("expected token in refresh window to still be usable")
+	}
+	if m.isTokenFresh(inRefreshWindow) {
+		t.Fatal("expected token in refresh window to not be fresh")
+	}
+
+	fresh := &TokenInfo{AccessToken: "t", ExpireTime: now.Add(2 * time.Hour)}
+	if !m.isTokenUsable(fresh) || !m.isTokenFresh(fresh) {
+		t.Fatal("expected fresh token to be usable and fresh")
+	}
+
+	if m.isTokenUsable(nil) {
+		t.Fatal("expected nil token to be unusable")
+	}
+}
+
+func TestReloadConfigLogOmitsSecrets(t *testing.T) {
+	tmpDir := t.TempDir()
+	oldCfgPath := filepath.Join(tmpDir, "old.yaml")
+	newCfgPath := filepath.Join(tmpDir, "new.yaml")
+
+	baseAccounts := []Account{{AppID: "wx-1", AppSecret: "old-secret"}}
+	oldCfg := Config{
+		WeChat:   WeChatConfig{TokenAPI: "https://old", RefreshAhead: 3600, AutoRefreshInterval: time.Minute},
+		API:      APIConfig{SignExpireHours: 1, Clients: []APIClient{{AppID: "c1", Secret: "old-client-secret", Status: "enabled"}}},
+		Accounts: baseAccounts,
+	}
+	newCfg := oldCfg
+	newCfg.Accounts = []Account{{AppID: "wx-1", AppSecret: "leaked-app-secret"}}
+
+	oldBody, err := yaml.Marshal(oldCfg)
+	if err != nil {
+		t.Fatalf("marshal old cfg: %v", err)
+	}
+	newBody, err := yaml.Marshal(newCfg)
+	if err != nil {
+		t.Fatalf("marshal new cfg: %v", err)
+	}
+	if err := os.WriteFile(oldCfgPath, oldBody, 0o644); err != nil {
+		t.Fatalf("write old cfg: %v", err)
+	}
+	if err := os.WriteFile(newCfgPath, newBody, 0o644); err != nil {
+		t.Fatalf("write new cfg: %v", err)
+	}
+
+	var buf bytes.Buffer
+	observed := zapcore.NewCore(
+		zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()),
+		zapcore.AddSync(&buf),
+		zapcore.InfoLevel,
+	)
+	prevLogger := logger
+	logger = zap.New(observed)
+	t.Cleanup(func() { logger = prevLogger })
+
+	prevCfg := cfg
+	cfg = oldCfg
+	t.Cleanup(func() { cfg = prevCfg })
+
+	redisClient = redis.NewClient(&redis.Options{Addr: "127.0.0.1:6379", DB: testRedisDB})
+	manager = NewTokenManager(newCfg.Accounts, newCfg.WeChat)
+	t.Cleanup(func() {
+		manager.StopAutoRefresh()
+		_ = redisClient.Close()
+	})
+
+	if err := reloadConfig(newCfgPath); err != nil {
+		t.Fatalf("reload config: %v", err)
+	}
+
+	out := buf.String()
+	for _, secret := range []string{"leaked-app-secret", "old-secret", "old-client-secret"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("log output contains secret %q:\n%s", secret, out)
+		}
+	}
+	if !strings.Contains(out, "accounts") {
+		t.Fatalf("log output should mention changed key \"accounts\":\n%s", out)
+	}
+}
+
+func TestReadyzHandlerFlipsWithServerReady(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	logger = zap.NewNop()
+
+	prevReady := serverReady
+	serverReady = false
+	t.Cleanup(func() { serverReady = prevReady })
+
+	rec := httptest.NewRecorder()
+	readyzHandler(newGinContext(rec))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 during preheating, got %d", rec.Code)
+	}
+
+	serverReady = true
+	rec = httptest.NewRecorder()
+	readyzHandler(newGinContext(rec))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 when ready, got %d", rec.Code)
+	}
+}
+
+func TestLivezHandlerAlwaysOK(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	livezHandler(newGinContext(rec))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+}
+
+func newGinContext(rec *httptest.ResponseRecorder) *gin.Context {
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+	return c
 }
 
 func mustGenerateKeyPair(t *testing.T) (*rsa.PrivateKey, *rsa.PublicKey) {
