@@ -7,7 +7,7 @@ set -e
 
 # 项目信息
 APP_NAME="wechat-token-manager"
-VERSION=${VERSION:-"1.0.0"}
+VERSION=${VERSION:-"v1.1.0"}
 BUILD_DIR="build"
 MAIN_FILE="main.go"
 
@@ -28,8 +28,8 @@ mkdir -p ${BUILD_DIR}
 BUILD_TIME=$(date +"%Y-%m-%d %H:%M:%S")
 GIT_COMMIT=$(git rev-parse --short HEAD 2>/dev/null || echo "unknown")
 
-# 通用 ldflags (-s 禁用符号表, -w 禁用 DWARF 调试信息)
-LDFLAGS="-s -w"
+# 通用 ldflags (-s 禁用符号表, -w 禁用 DWARF 调试信息, -X 注入版本号)
+LDFLAGS="-s -w -X main.Version=${VERSION}"
 
 # 定义目标平台
 PLATFORMS=(
